@@ -38,3 +38,51 @@ test("falls back to the legacy k93_ans websocket prefix", async () => {
   await api.call("list");
   assert.equal(api.hass.calls.at(-1), "k93_ans/list");
 });
+
+test("retries the subscription until Sentinel is available, then loads", async () => {
+  card.evaluate("wsPrefix = null");
+  const el = new (card.defined.get("sentinel-banner-card"))();
+  let available = false;
+  let loads = 0;
+  el._config = {};
+  el._render = () => {};
+  el._fetchList = async () => { loads += 1; };
+  const hass = fakeHass(() => ({}));
+  hass.connection.subscribeMessage = async () => {
+    if (!available) throw { code: "unknown_command" };
+    return () => {};
+  };
+  el.hass = hass;
+  await new Promise(setImmediate);
+  assert.equal(loads, 0);
+  assert.equal(card.timers.length, 1);
+  available = true;
+  await card.timers.pop().fn();
+  assert.equal(loads, 1);
+  assert.equal(typeof el._unsubscribe, "function");
+});
+
+test("drops a subscription that completes after the card was removed", async () => {
+  const el = new (card.defined.get("sentinel-banner-card"))();
+  let release;
+  let unsubscribed = 0;
+  el._config = {};
+  el._render = () => {};
+  el._fetchList = async () => {};
+  const hass = fakeHass(() => ({}));
+  hass.connection.subscribeMessage = () => new Promise((resolve) => { release = () => resolve(() => { unsubscribed += 1; }); });
+  el.hass = hass;
+  await new Promise(setImmediate);
+  el.disconnectedCallback();
+  release();
+  await new Promise(setImmediate);
+  assert.equal(unsubscribed, 1);
+  assert.equal(el._unsubscribe, null);
+});
+
+test("shows a date instead of a weekday after a week", () => {
+  const format = card.evaluate("formatRelativeTime");
+  const daysAgo = (days) => new Date(Date.now() - days * 86400000).toISOString();
+  assert.match(format(daysAgo(3), "en", "en"), /^[A-Z][a-z]+day /);
+  assert.match(format(daysAgo(30), "en", "en"), /^\d/);
+});

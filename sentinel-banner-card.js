@@ -1,5 +1,5 @@
 
-const CARD_VERSION = "0.2.2";
+const CARD_VERSION = "0.2.3";
 const CARD_TAG = "sentinel-banner-card";
 
 const IMPORTANCE_LEVELS = ["low", "normal", "high", "critical"];
@@ -167,7 +167,11 @@ class SentinelApi {
 
   subscribe(name, onEvent, params = {}) {
     return this._withPrefix((prefix) =>
-      this.hass.connection.subscribeMessage(onEvent, { ...params, type: `${prefix}/${name}` })
+      this.hass.connection.subscribeMessage(
+        onEvent,
+        { ...params, type: `${prefix}/${name}` },
+        { resubscribe: false }
+      )
     );
   }
 
@@ -252,6 +256,7 @@ function formatRelativeTime(iso, locale, lang) {
 
   if (diffDays === 0) return time;
   if (diffDays === 1) return `${strings.yesterday} ${time}`;
+  if (diffDays < 0 || diffDays >= 7) return `${date.toLocaleDateString(locale)} ${time}`;
   const weekday = weekdayFormatter(locale).format(date);
   const capitalizedWeekday = weekday.charAt(0).toUpperCase() + weekday.slice(1);
   return `${capitalizedWeekday} ${time}`;
@@ -263,7 +268,10 @@ class SentinelBannerCard extends HTMLElement {
     this.attachShadow({ mode: "open" });
     this._api = new SentinelApi();
     this._sentinelConfig = null;
-    this._onReconnect = () => this._fetchList();
+    this._onReconnect = () => {
+      this._unsubscribe = null;
+      this._connect();
+    };
     this._notifications = [];
     this._subscribed = false;
     this._unsubscribe = null;
@@ -324,18 +332,22 @@ class SentinelBannerCard extends HTMLElement {
     if (this._subscribed && query !== this._lastQuery) this._fetchList();
     this._lastQuery = query;
     this._render();
+    this._start();
+    this._startManualScroll();
   }
 
   set hass(hass) {
     this._hass = hass;
     this._api.hass = hass;
-    if (!this._subscribed) {
-      this._subscribed = true;
-      hass.connection.addEventListener("ready", this._onReconnect);
-      this._subscribe();
-      this._fetchList();
-      this._render();
-    }
+    this._start();
+  }
+
+  _start() {
+    if (this._subscribed || !this._hass || !this._config || !this.isConnected) return;
+    this._subscribed = true;
+    this._hass.connection.addEventListener("ready", this._onReconnect);
+    this._connect();
+    this._render();
   }
 
   _lang() {
@@ -359,20 +371,26 @@ class SentinelBannerCard extends HTMLElement {
   }
 
   connectedCallback() {
+    this._start();
     if (!this._clockInterval) {
       this._clockInterval = setInterval(() => this._refreshRelativeTimestamps(), 30000);
     }
-    if (!this._scrollRafId) {
-      this._lastScrollFrameTime = null;
-      this._manualScrollPausedUntil = Date.now() + this._manualScrollStartDelayMs();
-      this._manualScrollWasPaused = true;
-      this._manualScrollResumedAt = null;
-      this._scrollRafId = requestAnimationFrame(this._autoScrollTick);
-    }
+    this._startManualScroll();
+  }
+
+  _startManualScroll() {
+    if (this._scrollRafId || !this._config?.ticker_manual_scroll || !this.isConnected) return;
+    this._lastScrollFrameTime = null;
+    this._manualScrollPausedUntil = Date.now() + this._manualScrollStartDelayMs();
+    this._manualScrollWasPaused = true;
+    this._manualScrollResumedAt = null;
+    this._scrollRafId = requestAnimationFrame(this._autoScrollTick);
   }
 
   disconnectedCallback() {
     this._hass?.connection.removeEventListener("ready", this._onReconnect);
+    this._connectToken = null;
+    clearTimeout(this._retryTimer);
     if (this._unsubscribe) {
       this._unsubscribe();
       this._unsubscribe = null;
@@ -391,7 +409,9 @@ class SentinelBannerCard extends HTMLElement {
   _manualScrollTrack() {
     if (!this._config?.ticker_manual_scroll) return null;
     const track = this._manualTrackEl;
-    if (!track || !(this._manualGroupWidth > 0)) return null;
+    if (!track) return null;
+    if (!this._manualGroupWidth) this._manualGroupWidth = track.scrollWidth / 2;
+    if (!(this._manualGroupWidth > 0)) return null;
     return { track, groupWidth: this._manualGroupWidth };
   }
 
@@ -400,6 +420,10 @@ class SentinelBannerCard extends HTMLElement {
   }
 
   _autoScrollTick(time) {
+    if (!this._config?.ticker_manual_scroll) {
+      this._scrollRafId = null;
+      return;
+    }
     this._scrollRafId = requestAnimationFrame(this._autoScrollTick);
 
     const found = this._manualScrollTrack();
@@ -494,9 +518,11 @@ class SentinelBannerCard extends HTMLElement {
     this._tickerHostEl.addEventListener("pointercancel", endDrag);
   }
 
-  async _subscribe() {
+  async _connect(retryDelay = 5000) {
+    const token = (this._connectToken = {});
+    clearTimeout(this._retryTimer);
     try {
-      this._unsubscribe = await this._api.subscribe("subscribe", (msg) => {
+      const unsubscribe = await this._api.subscribe("subscribe", (msg) => {
         if (msg.notification) this._onUpdate(msg.notification);
         if (msg.deleted_ids) this._onDelete(msg.deleted_ids);
         if (msg.config) {
@@ -505,9 +531,18 @@ class SentinelBannerCard extends HTMLElement {
           this._render();
         }
       });
+      if (token !== this._connectToken) {
+        unsubscribe();
+        return;
+      }
+      this._unsubscribe = unsubscribe;
     } catch (err) {
-      console.error(`${CARD_TAG}: failed to subscribe`, err);
+      if (token !== this._connectToken) return;
+      console.warn(`${CARD_TAG}: failed to subscribe, retrying`, err);
+      this._retryTimer = setTimeout(() => this._connect(Math.min(retryDelay * 2, 60000)), retryDelay);
+      return;
     }
+    await this._fetchList();
   }
 
   _query() {
