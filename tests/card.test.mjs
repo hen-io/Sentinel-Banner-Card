@@ -86,3 +86,25 @@ test("shows a date instead of a weekday after a week", () => {
   assert.match(format(daysAgo(3), "en", "en"), /^[A-Z][a-z]+day /);
   assert.match(format(daysAgo(30), "en", "en"), /^\d/);
 });
+
+test("keeps the newest records in order plus everything unacknowledged", () => {
+  const el = new (card.defined.get("sentinel-banner-card"))();
+  el._config = { max_items: 2 };
+  el._render = () => {};
+  const add = (id, created, extra = {}) => el._onUpdate({ id, created, ...extra });
+  add("pending", "1", { requires_ack: true, acknowledged: false });
+  add("a", "2");
+  add("c", "4");
+  add("b", "3");
+  assert.deepEqual([...el._notifications].map((n) => n.id), ["c", "b", "pending"]);
+});
+
+test("a snoozed notification doesn't trigger the unacknowledged effects", () => {
+  const el = new (card.defined.get("sentinel-banner-card"))();
+  el._config = { unacknowledged_badge_color: "red", min_importance: "low" };
+  const record = { id: "1", title: "T", message: "M", channel: "info", created: "2026-01-01", requires_ack: true, acknowledged: false };
+  el._notifications = [record];
+  assert.match(el._renderTicker("en", "en"), /count-badge/);
+  el._notifications = [{ ...record, snoozed_until: "2026-01-02" }];
+  assert.doesNotMatch(el._renderTicker("en", "en"), /count-badge/);
+});

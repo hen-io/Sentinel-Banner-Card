@@ -1,5 +1,5 @@
 
-const CARD_VERSION = "0.2.3";
+const CARD_VERSION = "0.2.4";
 const CARD_TAG = "sentinel-banner-card";
 
 const IMPORTANCE_LEVELS = ["low", "normal", "high", "critical"];
@@ -260,6 +260,10 @@ function formatRelativeTime(iso, locale, lang) {
   const weekday = weekdayFormatter(locale).format(date);
   const capitalizedWeekday = weekday.charAt(0).toUpperCase() + weekday.slice(1);
   return `${capitalizedWeekday} ${time}`;
+}
+
+function tickerAnimation(host) {
+  return host.querySelector(".ticker-track")?.getAnimations?.()[0];
 }
 
 class SentinelBannerCard extends HTMLElement {
@@ -558,8 +562,16 @@ class SentinelBannerCard extends HTMLElement {
     return query;
   }
 
-  async _fetchList() {
+  _setNotifications(records) {
+    const limit = this._query().limit;
+    this._notifications = records
+      .sort((a, b) => (a.created < b.created ? 1 : a.created > b.created ? -1 : 0))
+      .filter((n, index) => index < limit || (n.requires_ack && !n.acknowledged));
+  }
+
+  async _fetchList(retryDelay = 5000) {
     const token = (this._fetchToken = (this._fetchToken || 0) + 1);
+    const changes = (this._changesWhileLoading = []);
     try {
       const query = this._query();
       const first = await this._api.call("list", query);
@@ -571,29 +583,27 @@ class SentinelBannerCard extends HTMLElement {
       this._sentinelConfig = config;
       const merged = new Map();
       for (const record of [...first.notifications, ...more.notifications]) merged.set(record.id, record);
-      this._notifications = [...merged.values()].sort((a, b) => (a.created < b.created ? 1 : -1));
+      this._setNotifications([...merged.values()]);
+      this._changesWhileLoading = null;
+      for (const change of changes) change();
       this._lastTickerHtml = null;
       this._render();
     } catch (err) {
-      console.error(`${CARD_TAG}: failed to load notifications`, err);
+      if (token !== this._fetchToken || !this.isConnected) return;
+      console.warn(`${CARD_TAG}: failed to load notifications, retrying`, err);
+      clearTimeout(this._retryTimer);
+      this._retryTimer = setTimeout(() => this._fetchList(Math.min(retryDelay * 2, 60000)), retryDelay);
     }
   }
 
   _onUpdate(record) {
-    const idx = this._notifications.findIndex((n) => n.id === record.id);
-    if (idx >= 0) {
-      this._notifications = [
-        ...this._notifications.slice(0, idx),
-        record,
-        ...this._notifications.slice(idx + 1),
-      ];
-    } else {
-      this._notifications = [record, ...this._notifications];
-    }
+    this._changesWhileLoading?.push(() => this._onUpdate(record));
+    this._setNotifications([record, ...this._notifications.filter((n) => n.id !== record.id)]);
     this._render();
   }
 
   _onDelete(deletedIds) {
+    this._changesWhileLoading?.push(() => this._onDelete(deletedIds));
     const idSet = new Set(deletedIds);
     this._notifications = this._notifications.filter((n) => !idSet.has(n.id));
     this._render();
@@ -667,7 +677,9 @@ class SentinelBannerCard extends HTMLElement {
   _renderTicker(locale, lang) {
     const cfg = this._config;
     const all = this._notifications || [];
-    const unacknowledged = all.filter((n) => n.requires_ack && !n.acknowledged && n.show_in_history !== false);
+    const unacknowledged = all.filter(
+      (n) => n.requires_ack && !n.acknowledged && !n.snoozed_until && n.show_in_history !== false
+    );
     const effectsEnabled = cfg.unacknowledged_effects !== false;
     const hasUnacknowledged = effectsEnabled && unacknowledged.length > 0;
     const iconHtml = this._titleIconHtml(hasUnacknowledged, effectsEnabled ? unacknowledged.length : 0);
@@ -681,6 +693,7 @@ class SentinelBannerCard extends HTMLElement {
     const items = all
       .filter((n) => matchesFilter(n, filter))
       .slice(0, cfg.ticker_limit ?? 10);
+    this._tickerIds = items.map((n) => n.id).join();
 
     if (!items.length) {
       return iconHtml ? `<div class="ticker-wrap">${iconHtml}</div>` : "";
@@ -943,8 +956,12 @@ class SentinelBannerCard extends HTMLElement {
     this._cardEl.classList.toggle("tappable", hasTapAction);
 
     if (tickerHtml !== this._lastTickerHtml) {
+      const position = this._tickerIds === this._lastTickerIds ? tickerAnimation(this._tickerHostEl)?.currentTime : null;
+      this._lastTickerIds = this._tickerIds;
       this._lastTickerHtml = tickerHtml;
       this._tickerHostEl.innerHTML = tickerHtml;
+      const animation = position ? tickerAnimation(this._tickerHostEl) : null;
+      if (animation) animation.currentTime = position;
       if (cfg.ticker_manual_scroll) {
         const track = this._tickerHostEl.querySelector(".ticker-track");
         this._manualTrackEl = track;
